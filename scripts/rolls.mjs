@@ -5,14 +5,15 @@ import {criticalFailure} from "../../swade-better-effects/scripts/roll-outcomes.
 import {setRollContext} from "../../swade-better-effects/scripts/roll-context.mjs";
 import {cleanRollNote} from "../../swade-better-effects/scripts/roll-notes.mjs";
 import {normalizeFlags} from "../../swade-better-effects/scripts/rules.mjs";
-import {MODULE_ID, EFFECTS, actorShots, allShots, attackModifier, rollNotes, rollOutcome, scaleOf, shotFlags, signed} from "./shots.mjs";
+import {MODULE_ID, EFFECTS, actorShots, attackModifier, findShot, rollNotes, rollOutcome, scaleOf, shotFlags, signed} from "./shots.mjs";
 import {disarmRuleLink} from "./disarm.mjs";
-import {copyManeuverSource, installManeuvers, maneuverDamageModifiers, prepareManeuvers} from "./maneuvers.mjs";
+const combat = () => game.modules.get("swade-better-combat")?.api;
 
 const dialogStates = new WeakMap();
 const pendingRolls = new WeakMap();
 const traitSources = new WeakMap();
 const linkedRolls = new WeakMap();
+const damageCommits = new WeakMap();
 
 const effects = () => game.modules.get(EFFECTS).api;
 const resolve = uuid => uuid ? foundry.utils.fromUuidSync(uuid) : null;
@@ -25,9 +26,10 @@ function wrap(object, method, handler) {
 }
 
 function captureTrait(actor, _trait, roll, modifiers, options) {
-  if (options.item?.type !== "weapon") return;
+  if (options?.item?.type !== "weapon") return;
   const context = roll.options[EFFECTS];
   const target = game.user.targets.first()?.document;
+  if (!context || !target?.actor || context.opposition || context.request || context.response) return;
   const result = effects().traitAdjustment(context, target);
   const conditional = [];
   // The effect hook appends its applicable modifiers before this hook runs.
@@ -43,15 +45,18 @@ function initialState(app) {
   const source = traitSources.get(app.ctx.roll);
   if (!app.isDamageRoll && !app.isAttack && !source) return;
   const linked = linkedRolls.get(app.ctx.roll);
-  const target = linked ? resolve(linked.tokenUuid) : source?.target ?? game.user.targets.first()?.document;
-  if (!target?.actor) return;
+  const context = app.ctx.roll.options[EFFECTS];
+  if (context?.opposition || context?.request || context?.response) return;
+  const boundTarget = linked?.tokenUuid ?? (context?.inlineDamage ? context.targetUuids?.[0] : null);
+  const target = boundTarget ? resolve(boundTarget) : source?.target ?? game.user.targets.first()?.document;
+  if (!target?.actor && !linked) return;
   const weapon = source?.item ?? app.ctx.item;
   const actor = weapon?.actor?.type === "vehicle" ? weapon.actor : app.ctx.actor ?? weapon?.actor;
-  const scaleMod = app.isDamageRoll ? null : app.ctx.mods.find(mod =>
-    ["SWADE.ScaleDifference", game.i18n.localize("SWADE.ScaleDifference")].includes(mod.label));
+  const scaleLabels = ["SWADE.ScaleDifference", game.i18n.localize("SWADE.ScaleDifference")];
+  const scaleMod = app.isTraitRoll ? app.ctx.mods.find(mod => scaleLabels.includes(mod.label)) : null;
   return {
     target, linked, source, actor, weapon, scaleMod, selected: linked?.id ?? "",
-    context: source?.context ?? app.ctx.roll.options[EFFECTS] ?? effects().makeRollContext(actor, weapon),
+    context: context ?? effects().makeRollContext(actor, weapon),
     noAcing: false, replaced: new Map(), added: []
   };
 }
@@ -84,12 +89,14 @@ function changeModifiers(app, state, shot) {
   const flags = normalizeFlags([...shotFlags(shot), ...documentFlags(shot.item)]);
   const shotContext = {...state.context, roll: normalizeFlags([...state.context.roll, ...flags]), targetUuids: [state.target.uuid],
     calledShotId: shot.id, targetItemId: shot.item?.id};
+  const replaced = app.isTraitRoll ? [state.scaleMod, ...state.source?.conditional ?? []]
+    : shot.kind === "item" ? mods.filter(mod => ["SWADE.BonusDamage", bonusDamage()].includes(mod.label)) : [];
+  for (const mod of replaced) {
+    if (!mod) continue;
+    state.replaced.set(mod, mod.ignore);
+    mod.ignore = true;
+  }
   if (app.isTraitRoll) {
-    for (const mod of [state.scaleMod, ...state.source?.conditional ?? []]) {
-      if (!mod) continue;
-      state.replaced.set(mod, mod.ignore);
-      mod.ignore = true;
-    }
     const adjustment = effects().traitAdjustment(shotContext, state.target);
     shotContext.traitApplied = adjustment.value;
     shotContext.traitTargetUuid = state.target.uuid;
@@ -100,7 +107,7 @@ function changeModifiers(app, state, shot) {
   if (app.isDamageRoll && state.linked?.raisedAttack && shot.kind === "location") {
     const die = state.weapon?.system.bonusDamageDie ?? 6;
     const count = state.weapon?.system.bonusDamageDice ?? 1;
-    state.added.push({label: bonusDamage(), value: `+${count}d${die}x`});
+    state.added.push({label: bonusDamage(), value: state.linked.raiseFormula ?? `+${count}d${die}x`});
   }
   mods.push(...state.added);
   state.shot = shot;
@@ -121,9 +128,10 @@ function prepareDialog(app) {
   const state = dialogStates.get(app) ?? initialState(app);
   if (!state) return;
   dialogStates.set(app, state);
-  state.groups = actorShots(state.target.actor);
-  const shot = [...state.groups.locations, ...state.groups.items].find(entry => entry.id === state.selected);
-  if (state.current !== state.selected || (!!state.shot && !shot)) {
+  state.groups = state.linked ? {locations: [], items: []} : actorShots(state.target?.actor);
+  const shot = state.linked ? findShot(state.target?.actor, state.selected)
+    : (state.selected.startsWith("item:") ? state.groups.items : state.groups.locations).find(entry => entry.id === state.selected);
+  if (state.current !== state.selected || !!state.shot !== !!shot) {
     state.current = state.selected;
     changeModifiers(app, state, shot);
   }
@@ -141,12 +149,16 @@ function buildShotRoll(original, terms, options, damage) {
   // original first term is registered, so conditional damage is added once.
   const copies = terms.map(term => foundry.dice.terms.RollTerm.fromData(foundry.utils.deepClone(term.toJSON())));
   const roll = original(copies, {...options, [MODULE_ID]: state.snapshot});
-  if (!damage) copyManeuverSource(terms[0], roll);
+  if (!damage) combat()?.copyAttackSource?.(terms[0], roll);
   let context = state.rollContext;
   if (damage) {
+    const commit = damageCommits.get(terms[0]);
     const acing = state.shot.kind !== "item" && !state.noAcing;
     const rules = sharedDamageRules(context);
     context = applyDamageFormula(roll, context, rules, acing);
+    if (roll.terms[0] && commit) damageCommits.set(roll.terms[0], commit);
+    const combatDamage = terms[0].options["swade-better-combat"];
+    if (roll.terms[0] && combatDamage) roll.terms[0].options["swade-better-combat"] = combatDamage;
     roll.options[conditionalBreakdown] = rules.filter(rule => ["add", "subtract"].includes(rule.type ?? "add"))
       .map(rule => ({label: rule.label, value: rule.type === "subtract" ? `-${rule.formula ?? rule.value}` : rule.formula ?? rule.value}));
   } else {
@@ -168,7 +180,7 @@ function renderRollPicker(app, root) {
   toggle.className = "toggle-list";
   toggle.setAttribute("aria-label", sbsI18n("swade-better-called-shots.UI.CalledShot_80891ed8d2"));
   toggle.setAttribute("aria-expanded", "false");
-  toggle.dataset.tooltip = state.target.name;
+  toggle.dataset.tooltip = state.target?.name ?? state.linked?.tokenName ?? "";
   toggle.disabled = !!state.linked;
   const caret = doc.createElement("i");
   caret.className = "fa-solid fa-caret-right";
@@ -207,7 +219,7 @@ function renderRollPicker(app, root) {
     choices.append(entry);
   };
   addChoice("", "None");
-  for (const [label, shots] of [[sbsI18n("swade-better-called-shots.UI.Bodylocations_fc7007c432"), state.groups.locations], [sbsI18n("swade-better-called-shots.UI.Items_fb8e7a1a3c"), state.groups.items]]) {
+  for (const [label, shots] of [[state.target.actor.type === "vehicle" ? "Vehicle parts" : sbsI18n("swade-better-called-shots.UI.Bodylocations_fc7007c432"), state.groups.locations], [sbsI18n("swade-better-called-shots.UI.Items_fb8e7a1a3c"), state.groups.items]]) {
     if (!shots.length) continue;
     const heading = doc.createElement("li");
     heading.className = "group-header";
@@ -240,66 +252,75 @@ function renderRollPicker(app, root) {
   noAcing.addEventListener("change", () => { state.noAcing = noAcing.checked; });
   const raise = root.querySelector('button[name="extra"]');
   if (raise) raise.disabled = raise.hidden = objectShot || !!state.linked;
-  const submit = root.querySelector("button.submit-roll");
-  if (state.linked && !state.shot && submit) submit.disabled = true;
+  if (state.linked && !state.shot) {
+    for (const submit of root.querySelectorAll("button.submit-roll")) submit.disabled = true;
+  }
 }
 
 export function getCalledShot(message) {
+  if (message.flags?.["swade-better-mounts"]?.redirectedShot) return null;
   return message.getFlag(MODULE_ID, "shot") ?? message.significantRoll?.options?.[MODULE_ID];
 }
 
 export function attackOutcomes(message, shot) {
   const roll = message.significantRoll;
-  const adjustment = Number(message.flags?.["swade-tools"]?.gmmod) || 0;
-  const critical = criticalFailure(roll);
+  const adjustment = combat()?.rollAdjustment?.(message) ?? 0;
+  const critical = message.isCritfail ?? criticalFailure(roll);
   const pool = roll.terms[0];
-  if (!Array.isArray(pool?.rolls)) return [rollOutcome(roll.total + adjustment, shot.targetNumber, critical)];
+  if (!Array.isArray(pool?.rolls)) return [{...rollOutcome(roll.total + adjustment, shot.targetNumber, critical), shot: 0}];
   const modifier = roll.total - pool.total + adjustment;
-  return pool.rolls.filter((_die, index) => pool.results[index]?.active && !pool.results[index].discarded)
-    .map(die => rollOutcome(die.total + modifier, shot.targetNumber, critical));
+  return pool.rolls.flatMap((die, index) => pool.results[index]?.active && !pool.results[index].discarded
+    ? [{...rollOutcome(die.total + modifier, shot.targetNumber, critical), shot: index}] : []);
 }
 
 export async function rollShotDamage(message, raisedAttack, actionId) {
   const shot = getCalledShot(message);
   if (!shot) return;
   const target = resolve(shot?.tokenUuid);
-  if (!allShots(target?.actor).some(entry => entry.id === shot.id)) {
+  if (!findShot(target?.actor, shot.id)) {
     return ui.notifications.warn(sbsI18n("swade-better-called-shots.UI.Thatcalledshotisnolonger_7b54922f9e"));
   }
   const weapon = resolve(shot.weaponUuid);
   const action = weapon?.system.actions?.additional?.[actionId];
   const damageAction = action?.type === "damage" ? action : null;
-  if (!weapon?.isOwner || !(damageAction?.override || weapon.system.damage)) return ui.notifications.warn(sbsI18n("swade-better-called-shots.UI.Theweaponforthisattackis_4463262767"));
+  const vehicles = game.modules.get("swade-better-vehicles")?.api;
+  const station = weapon?.actor?.type === "vehicle" && message.isAuthor &&
+    vehicles?.weaponOperator?.(weapon, resolve(vehicles.stationShot?.(message)?.token));
+  if (!(weapon?.isOwner || station) || !(damageAction?.override || weapon.system.damage)) return ui.notifications.warn(sbsI18n("swade-better-called-shots.UI.Theweaponforthisattackis_4463262767"));
   const damageMod = game.swade.itemChatCardHelper.getDamageMod(weapon);
-  const additionalMods = maneuverDamageModifiers(message);
+  const additionalMods = combat()?.maneuverDamageModifiers?.(message) ?? [];
   if (damageMod) additionalMods.push(damageMod);
   if (damageAction?.modifier) additionalMods.push({label: damageAction.name, value: damageAction.modifier});
+  const attack = message.getFlag("swade-better-combat", "attack") ?? {profiles: []};
   return weapon.rollDamage({additionalMods, dmgOverride: damageAction?.override, ap: damageAction?.ap,
-    isHeavyWeapon: damageAction?.isHeavyWeapon, flavour: damageAction?.name,
+    isHeavyWeapon: damageAction?.isHeavyWeapon, flavour: damageAction?.name, sbsTargetingAction: damageAction ? actionId : "damage",
+    betterCombatAttack: attack, betterCombatAttackId: attack.id ?? message.id,
+    betterCombatTargets: [{uuid: target.uuid, name: target.name}],
     [MODULE_ID]: {...shot, raisedAttack: shot.kind === "location" && raisedAttack}});
 }
 
 export function installRolls() {
-  installManeuvers();
+  for (const id of ["calledHand", "calledHeadVitals", "calledLimbs"]) delete CONFIG.SWADE.rollModifiers.attack.modifiers[id];
+  delete CONFIG.SWADE.rollModifiers.damage.modifiers.calledHeadVitals;
   const {RollDialog} = game.swade;
   const {TraitRoll, DamageRoll} = CONFIG.Dice;
   Hooks.on("swadePreRollSkill", captureTrait);
   Hooks.on("swadePreRollAttribute", captureTrait);
   Hooks.on("swadeRollDamage", (_actor, _item, roll, mods, options) => {
+    if (typeof options?.betterCombatSpendPower === "function") damageCommits.set(roll.terms[0], options.betterCombatSpendPower);
     const linked = options?.[MODULE_ID];
     if (!linked) return;
     linkedRolls.set(roll, linked);
     const current = game.user.targets.first()?.document;
-    if (current?.uuid === linked.tokenUuid) return;
-    const original = new Set(current?.actor?.system.stats?.globalMods.targetDamage ?? []);
+    if (current?.uuid === linked.tokenUuid || options.sbeInlineTargetUuid === linked.tokenUuid) return;
+    const original = new Set(current?.actor?.system.stats?.globalMods?.targetDamage ?? []);
     for (let index = mods.length - 1; index >= 0; index--) {
       if (original.has(mods[index])) mods.splice(index, 1);
     }
     const target = resolve(linked.tokenUuid);
-    mods.push(...target?.actor?.system.stats?.globalMods.targetDamage ?? []);
+    mods.push(...target?.actor?.system.stats?.globalMods?.targetDamage ?? []);
   });
   wrap(RollDialog.prototype, "_prepareContext", async function (original, ...args) {
-    prepareManeuvers(this);
     const state = prepareDialog(this);
     const context = await original(...args);
     if (state?.shot?.kind === "item" && this.isDamageRoll) context.noAcing = true;
@@ -311,6 +332,13 @@ export function installRolls() {
   });
   wrap(TraitRoll, "fromTerms", function (original, terms, options) { return buildShotRoll(original, terms, options, false); });
   wrap(DamageRoll, "fromTerms", function (original, terms, options) { return buildShotRoll(original, terms, options, true); });
+  wrap(DamageRoll.prototype, "toMessage", async function (original, data, options) {
+    if (this.options[MODULE_ID] && options?.create !== false && !this.rerollMode) {
+      // Conditional damage rebuilds the dice, so Better Combat's original term no longer carries the pending spend.
+      await damageCommits.get(this.terms[0])?.(this);
+    }
+    return original(data, options);
+  });
 
   const acing = Object.getOwnPropertyDescriptor(DamageRoll.prototype, "acing");
   Object.defineProperty(DamageRoll.prototype, "acing", {...acing, set(value) {

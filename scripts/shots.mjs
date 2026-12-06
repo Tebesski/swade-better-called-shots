@@ -71,8 +71,8 @@ export function gearSettings(item) {
 
 export function generatedGearFlags(item) {
   if (item?.type !== "armor") return [];
-  const flags = ["armor", ...Object.keys(item.system.locations).filter(key => item.system.locations[key]).map(key => `armor-${key}`)];
-  if (gearSettings(item).allowCalledShots) flags.push("called-shot");
+  const flags = ["armor", ...Object.entries(item.system.locations ?? {}).filter(([, covered]) => covered).map(([key]) => `armor-${key}`)];
+  if (item.getFlag(MODULE_ID, "shot")?.allowCalledShots) flags.push("called-shot");
   return flags;
 }
 
@@ -83,13 +83,14 @@ export function damageRuleSettings(item, key) {
   return {value: Math.max(0, number(saved.value, 4)), flags};
 }
 
-function equippedArmour(actor) {
+function equippedArmour(actor, items = actor.itemTypes.armor) {
   const {EQUIPPED} = CONFIG.SWADE.CONST.EQUIP_STATE;
-  return actor.itemTypes.armor.filter(item => item.system.equipStatus === EQUIPPED && (item.system.quantity ?? 1) > 0);
+  return items.filter(item => item.system.equipStatus === EQUIPPED && (item.system.quantity ?? 1) > 0);
 }
 
 function actorWithEquippedArmour(actor) {
-  const equipped = {...actor.itemTypes, armor: equippedArmour(actor)};
+  const types = actor.itemTypes;
+  const equipped = {...types, armor: equippedArmour(actor, types.armor)};
   // Use SWADE's stacking and armour effects with the stricter equipment filter.
   return new Proxy(actor, {get(target, key) {
     return key === "itemTypes" ? equipped : Reflect.get(target, key, target);
@@ -108,32 +109,43 @@ function armourFor(actor, location, {exposedFace = false} = {}) {
 }
 
 function hasVitals(actor) {
-  const traits = [...actor.items].filter(item => ["ancestry", "ability", "edge"].includes(item.type));
-  return !traits.some(item => ["construct", "undead"].includes(item.system.swid)
-    || ["construct", "undead"].includes(item.name.trim().toLowerCase()))
+  return !actor.items.some(item => ["ancestry", "ability", "edge"].includes(item.type)
+    && (["construct", "undead"].includes(item.system.swid)
+    || ["construct", "undead"].includes(item.name.trim().toLowerCase())))
     && !actor.getFlag(EFFECTS, "tags")?.includes("no-vitals");
 }
 
-export function actorLocations(actor, {headHelmet} = {}) {
+export function actorLocations(actor, {headHelmet, id: selectedId} = {}) {
+  if (actor?.type === "vehicle") {
+    const parts = game.modules.get("swade-better-vehicles")?.api?.vehicleLocations?.(actor) ?? [];
+    return selectedId ? parts.filter(part => part.id === selectedId) : parts;
+  }
   if (!isCreature(actor)) return [];
+  const definitions = selectedId ? LOCATIONS.filter(definition => definition.id === selectedId) : LOCATIONS;
+  if (!definitions.length) return [];
   const equipped = actorWithEquippedArmour(actor);
   const savedLocations = actor.getFlag(MODULE_ID, "locations") ?? {};
-  const helmet = equipped.itemTypes.armor.some(item => item.system.locations.head && !item.system.isNaturalArmor);
   const helmetMode = (headHelmet ?? savedLocations.head?.helmet) === "opened" ? "opened" : "closed";
-  const living = hasVitals(actor);
+  const living = !definitions.some(definition => definition.damage) || hasVitals(actor);
   const derivedScale = scaleOf(actor);
-  return LOCATIONS.map(definition => {
+  const defences = new Map();
+  const defenceAt = (location, exposedFace = false) => {
+    // The face is the only location that can omit worn armour.
+    const key = exposedFace ? "face" : location;
+    if (!defences.has(key)) defences.set(key, armourFor(equipped, location, {exposedFace}));
+    return defences.get(key);
+  };
+  return definitions.map(definition => {
     const {id, name} = definition;
     const saved = savedLocations[id] ?? {};
     // A general limb shot is aimed at the less protected of the arms and legs.
-    let location = definition.location;
-    if (id === "limbs") {
-      const arms = armourFor(equipped, "arms"), legs = armourFor(equipped, "legs");
-      location = arms.armour < legs.armour || (arms.armour === legs.armour && !arms.heavy) ? "arms" : "legs";
-    }
-    const hasHelmet = id === "head" && helmet;
+    const hasHelmet = id === "head" && equipped.itemTypes.armor.some(item => item.system.locations.head && !item.system.isNaturalArmor);
     const exposedFace = hasHelmet && helmetMode === "opened";
-    const defence = armourFor(equipped, location, {exposedFace});
+    let defence;
+    if (id === "limbs") {
+      const arms = defenceAt("arms"), legs = defenceAt("legs");
+      defence = arms.armour < legs.armour || (arms.armour === legs.armour && !arms.heavy) ? arms : legs;
+    } else defence = defenceAt(definition.location, exposedFace);
     const deriveArmour = saved.deriveArmour !== false;
     const deriveScale = saved.deriveScale !== false;
     const defaultAttack = definition.attack - (exposedFace ? 1 : 0);
@@ -142,7 +154,7 @@ export function actorLocations(actor, {headHelmet} = {}) {
       armour: deriveArmour ? defence.armour : Math.max(0, number(saved.armour, defence.armour)),
       derivedArmour: defence.armour,
       armourOverride: Math.max(0, number(saved.armour, defence.armour)),
-      heavy: defence.heavy && (deriveArmour || number(saved.armour) > 0),
+      heavy: defence.heavy && (deriveArmour || number(saved.armour, defence.armour) > 0),
       scale: deriveScale ? derivedScale : number(saved.scale, derivedScale),
       derivedScale,
       scaleOverride: number(saved.scale, derivedScale),
@@ -158,19 +170,25 @@ export function actorLocations(actor, {headHelmet} = {}) {
 }
 
 export function actorShots(actor, options) {
+  if (actor?.type === "vehicle") return {locations: actorLocations(actor, options), items: []};
   if (!isCreature(actor)) return {locations: [], items: []};
   const locations = actorLocations(actor, options);
   const {CARRIED} = CONFIG.SWADE.CONST.EQUIP_STATE;
   const items = actor.items.filter(item => isGear(item) && item.system.equipStatus >= CARRIED && (item.system.quantity ?? 1) > 0)
+    .filter(item => item.getFlag(MODULE_ID, "shot")?.allowCalledShots ?? item.type !== "armor")
     .map(item => ({...gearSettings(item), id: `item:${item.id}`, name: item.name, kind: "item", item, mode: equipMode(item)}))
-    .filter(shot => shot.allowCalledShots)
     .sort((first, second) => first.name.localeCompare(second.name));
   return {locations, items};
 }
 
-export function allShots(actor) {
-  const {locations, items} = actorShots(actor);
-  return [...locations, ...items];
+export function findShot(actor, id) {
+  if (!id) return;
+  if (!id.startsWith("item:")) return actorLocations(actor, {id})[0];
+  if (!isCreature(actor)) return;
+  const item = actor.items.get(id.slice(5));
+  if (!isGear(item) || !(item.system.equipStatus >= CONFIG.SWADE.CONST.EQUIP_STATE.CARRIED) || (item.system.quantity ?? 1) <= 0) return;
+  const settings = gearSettings(item);
+  if (settings.allowCalledShots) return {...settings, id, name: item.name, kind: "item", item, mode: equipMode(item)};
 }
 
 export function attackModifier(shot, attackerScale) {
@@ -186,8 +204,16 @@ export function shotFlags(shot) {
 
 export function addTargetFlags(context, token, actor, item, flags) {
   if (!context.calledShotId || !context.targetUuids?.includes(token?.uuid)) return;
-  const shot = item ? {...gearSettings(item), item, name: item.name}
-    : actorLocations(actor).find(location => location.id === context.calledShotId);
+  let shot;
+  if (item) {
+    const savedFlags = item.getFlag(MODULE_ID, "shot")?.flags;
+    shot = {flags: Array.isArray(savedFlags) ? savedFlags : [], item, name: item.name};
+  } else if (actor?.type === "vehicle") shot = findShot(actor, context.calledShotId);
+  else if (isCreature(actor)) {
+    const definition = LOCATIONS.find(location => location.id === context.calledShotId);
+    const savedFlags = actor.getFlag(MODULE_ID, "locations")?.[context.calledShotId]?.flags;
+    if (definition) shot = {name: definition.name, flags: Array.isArray(savedFlags) ? savedFlags : []};
+  }
   if (shot) flags.push(...shotFlags(shot));
 }
 
@@ -200,21 +226,22 @@ export function addDamageRules(context, actor, token, item, rules) {
       priority: resolutionOnly ? Number.MAX_SAFE_INTEGER : undefined,
       predicate: {op: "all", children: flags.map(flag => ({op: "flag", source: "roll", flag}))}});
   };
-  if (context.targetItemId) {
+  if (context.targetItemId && context.targetUuids?.includes(token?.uuid)) {
     if (item && item.type !== "armor") {
-      add(item, sbsI18n("swade-better-called-shots.UI.resistance_be970d090a"), sbsI18n("swade-better-called-shots.UI.Resistance_c35070bce1"), sbsI18n("swade-better-called-shots.UI.subtract_1cc624bbe4"));
-      add(item, sbsI18n("swade-better-called-shots.UI.weakness_448545189b"), sbsI18n("swade-better-called-shots.UI.Weakness_f3e0689e79"), sbsI18n("swade-better-called-shots.UI.add_7e9e5ac30f"));
+      add(item, "resistance", sbsI18n("swade-better-called-shots.UI.Resistance_c35070bce1"), "subtract");
+      add(item, "weakness", sbsI18n("swade-better-called-shots.UI.Weakness_f3e0689e79"), "add");
     }
     return;
   }
   if (!isCreature(actor)) return;
   const location = context.calledShotId && context.targetUuids?.includes(token?.uuid)
-    ? actorLocations(actor).find(shot => shot.id === context.calledShotId) : undefined;
+    ? findShot(actor, context.calledShotId) : undefined;
   const worn = location?.worn ?? equippedArmour(actor).filter(armour => armour.system.locations.torso);
-  for (const armour of worn) add(armour, sbsI18n("swade-better-called-shots.UI.resistance_be970d090a"), sbsI18n("swade-better-called-shots.UI.Resistance_c35070bce1"), sbsI18n("swade-better-called-shots.UI.subtract_1cc624bbe4"), true);
+  for (const armour of worn) add(armour, "resistance", sbsI18n("swade-better-called-shots.UI.Resistance_c35070bce1"), "subtract", true);
 }
 
 export function referenceNotes(shot, disarmLink) {
+  if (shot.kind === "item" || shot.id.startsWith("vehicle-")) return [];
   const disarm = disarmLink || sbsI18n("swade-better-called-shots.UI.Disarmed_0556143cca");
   const notes = {
     hand: [{defaultId: "hit", stage: "attack", outcome: "success", text: `The target may be ${disarm}.`},
@@ -255,6 +282,7 @@ export function rollOutcome(total, target, critical = false) {
 }
 
 export function locationDefence(actor, shot) {
+  if (actor.type === "vehicle") return {armor: shot.armour, toughness: actor.system.toughness.total - actor.system.toughness.armor + shot.armour};
   const current = actor.system.stats.toughness;
   return {armor: shot.armour, toughness: Number(current.value) - Number(current.armor) + shot.armour};
 }

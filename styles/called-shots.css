@@ -49,8 +49,8 @@
 .swade .bcs-sheet-button:is(:hover, :focus-visible) .bcs-hover-image {
    display: block;
 }
-.swade .bcs-sheet-button:active,
-.swade .bcs-sheet-button:focus {
+.swade .bcs-sheet-button:active:not(:focus-visible),
+.swade .bcs-sheet-button:focus:not(:focus-visible) {
    outline: none !important;
    border: none !important;
    box-shadow: none !important;

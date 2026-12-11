@@ -78,6 +78,14 @@ function renderShotCard(message, root) {
   const hits = attacks.filter(attack => attack.success);
   const outcome = damage ? damageOutcome(message, shot)
     : hits.reduce((best, attack) => attack.raises > best.raises ? attack : best, hits[0] ?? attacks[0] ?? {success: false, raises: 0});
+  if (shot.kind === "location" && root.querySelector(".sbe-target-row")) {
+    void renderNotes(message, root, shot, outcome).catch(report);
+    if (!damage && shot.notes?.some(note => note.stage === "damage")) {
+      const saved = game.modules.get("swade-better-effects")?.api?.inlineDamageMessage?.(message, shot.tokenUuid);
+      if (saved) void renderNotes(saved, root, shot, damageOutcome(saved, shot)).catch(report);
+    }
+    return;
+  }
   caption.textContent = `${shot.tokenName} · ${shot.name}`;
   result.append(caption);
 

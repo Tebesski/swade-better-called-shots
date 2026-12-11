@@ -26,7 +26,7 @@ function wrap(object, method, handler) {
 }
 
 function captureTrait(actor, _trait, roll, modifiers, options) {
-  if (options?.item?.type !== "weapon") return;
+  if (options?.betterCombatFreeAttack || options?.item?.type !== "weapon") return;
   const context = roll.options[EFFECTS];
   const target = game.user.targets.first()?.document;
   if (!context || !target?.actor || context.opposition || context.request || context.response) return;
@@ -42,6 +42,7 @@ function captureTrait(actor, _trait, roll, modifiers, options) {
 }
 
 function initialState(app) {
+  if (app.ctx.roll.options?.betterCombatFreeAttack) return;
   const source = traitSources.get(app.ctx.roll);
   if (!app.isDamageRoll && !app.isAttack && !source) return;
   const linked = linkedRolls.get(app.ctx.roll);
@@ -190,9 +191,15 @@ function renderRollPicker(app, root) {
   dropdown.id = `${app.id}-called-shot`;
   dropdown.hidden = true;
   toggle.setAttribute("aria-controls", dropdown.id);
+  const search = doc.createElement("input");
+  search.type = "search";
+  search.className = "searchBox";
+  search.autocomplete = "off";
+  search.placeholder = game.i18n.localize("FILES.Search");
+  search.setAttribute("aria-label", search.placeholder);
   const choices = doc.createElement("ol");
   choices.className = "selections unmarked-list";
-  dropdown.append(choices);
+  dropdown.append(search, choices);
   row.append(toggle, dropdown);
   presets.after(row);
   const messageMode = root.querySelector("#messageMode");
@@ -211,32 +218,54 @@ function renderRollPicker(app, root) {
     button.textContent = label;
     if ((state.shot?.id ?? "") === id) button.setAttribute("aria-current", "true");
     button.addEventListener("click", () => {
-      state.selected = id;
+      state.selected = state.selected === id ? "" : id;
       state.messageMode = messageMode.value;
       void app.render({force: true});
     });
     entry.append(button);
     choices.append(entry);
+    return entry;
   };
-  addChoice("", "None");
-  for (const [label, shots] of [[state.target.actor.type === "vehicle" ? "Vehicle parts" : sbsI18n("swade-better-called-shots.UI.Bodylocations_fc7007c432"), state.groups.locations], [sbsI18n("swade-better-called-shots.UI.Items_fb8e7a1a3c"), state.groups.items]]) {
+  const groups = new Map();
+  for (const [label, shots] of [[state.target?.actor?.type === "vehicle" ? "Vehicle parts" : sbsI18n("swade-better-called-shots.UI.Bodylocations_fc7007c432"), state.groups.locations], [sbsI18n("swade-better-called-shots.UI.Items_fb8e7a1a3c"), state.groups.items]]) {
     if (!shots.length) continue;
     const heading = doc.createElement("li");
     heading.className = "group-header";
     heading.textContent = label;
     choices.append(heading);
+    const entries = [];
     for (const shot of shots) {
       const modifier = app.isDamageRoll ? shot.damage : attackModifier(shot, scaleOf(state.actor));
-      addChoice(shot.id, `${shot.name} (${signed(modifier)})`);
+      entries.push(addChoice(shot.id, `${shot.name} (${signed(modifier)})`));
     }
+    groups.set(heading, entries);
   }
+  const {SearchFilter} = foundry.applications.ux;
+  const filterChoices = () => {
+    const query = SearchFilter.cleanQuery(search.value).toLocaleLowerCase();
+    for (const [heading, entries] of groups) {
+      for (const entry of entries) entry.hidden = !SearchFilter.cleanQuery(entry.textContent).toLocaleLowerCase().includes(query);
+      heading.hidden = entries.every(entry => entry.hidden);
+    }
+    choices.scrollTop = 0;
+  };
+  search.addEventListener("input", filterChoices);
+  search.addEventListener("keydown", event => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    event.stopPropagation();
+  });
   const show = visible => {
     if (visible) dropdown.style.width = doc.defaultView.getComputedStyle(toggle).width;
     dropdown.hidden = !visible;
     toggle.setAttribute("aria-expanded", String(visible));
     caret.classList.toggle("rotate", visible);
   };
-  toggle.addEventListener("click", () => show(dropdown.hidden));
+  toggle.addEventListener("click", () => {
+    const opening = dropdown.hidden;
+    show(opening);
+    if (opening) search.focus();
+  });
   row.addEventListener("focusout", event => { if (!row.contains(event.relatedTarget)) show(false); });
   row.addEventListener("keydown", event => {
     if (event.key !== "Escape" || dropdown.hidden) return;

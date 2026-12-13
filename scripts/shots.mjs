@@ -110,8 +110,8 @@ function armourFor(actor, location, {exposedFace = false} = {}) {
 
 function hasVitals(actor) {
   return !actor.items.some(item => ["ancestry", "ability", "edge"].includes(item.type)
-    && (["construct", "undead"].includes(item.system.swid)
-    || ["construct", "undead"].includes(item.name.trim().toLowerCase())))
+    && (["construct", "undead", "no-vital-organs"].includes(item.system.swid)
+    || ["construct", "undead", "no vital organs"].includes(item.name.trim().toLowerCase())))
     && !actor.getFlag(EFFECTS, "tags")?.includes("no-vitals");
 }
 

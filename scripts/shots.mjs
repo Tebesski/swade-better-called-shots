@@ -1,5 +1,5 @@
+import {effects, breakingThings} from "./integrations.mjs";
 import {t as sbsI18n} from "./i18n.mjs";
-import {normalizeFlags, normalizePattern} from "../../swade-better-effects/scripts/rules.mjs";
 
 export const MODULE_ID = "swade-better-called-shots";
 export const EFFECTS = "swade-better-effects";
@@ -51,9 +51,11 @@ function equipMode(item) {
 
 export function gearSettings(item) {
   const saved = item.getFlag(MODULE_ID, "shot") ?? {};
+  const material = breakingThings()?.getObjectStats(item);
   const derivedScale = item.type === "armor" ? scaleOf(item.actor) : -2;
   return {
-    hardness: Math.max(0, number(saved.hardness, 5)),
+    hardness: material?.hardness ?? Math.max(0, number(saved.hardness, 5)),
+    material,
     heavy: item.system.isHeavyArmor ?? (item.type !== "armor" && saved.heavy === true),
     allowCalledShots: saved.allowCalledShots ?? (item.type !== "armor"),
     scale: number(saved.scale, derivedScale),
@@ -79,7 +81,7 @@ export function generatedGearFlags(item) {
 export function damageRuleSettings(item, key) {
   const saved = item.getFlag(MODULE_ID, key) ?? {};
   const flags = [...new Set((Array.isArray(saved.flags) ? saved.flags : String(saved.flags ?? "").split(","))
-    .map(normalizePattern).filter(Boolean))];
+    .map(effects().normalizePattern).filter(Boolean))];
   return {value: Math.max(0, number(saved.value, 4)), flags};
 }
 
@@ -199,7 +201,17 @@ export function attackModifier(shot, attackerScale) {
 }
 
 export function shotFlags(shot) {
-  return normalizeFlags([shot.name, "called-shot", ...generatedGearFlags(shot.item), ...shot.flags]);
+  return effects().normalizeFlags([shot.name, "called-shot", ...generatedGearFlags(shot.item), ...shot.flags]);
+}
+
+export function calledShotContext(context, shot, targetUuid) {
+  const {normalizeFlags} = effects();
+  const locations = normalizeFlags([shot.kind === "item" ? "" : shot.id, shot.name]);
+  const called = ["called-shot", ...locations.map(location => `called-shot-${location}`)];
+  // Item and location properties belong to the target, via addTargetFlags.
+  return {...context, roll: normalizeFlags([...context.roll, ...called]),
+    grantedRollFlags: context.grantedRollFlags?.filter(flag => !called.includes(flag)),
+    targetUuids: [targetUuid], calledShotId: shot.id, targetItemId: shot.item?.id};
 }
 
 export function addTargetFlags(context, token, actor, item, flags) {
@@ -218,7 +230,6 @@ export function addTargetFlags(context, token, actor, item, flags) {
 }
 
 export function addDamageRules(context, actor, token, item, rules) {
-  if (!actor) return;
   const add = (source, key, label, type, resolutionOnly = false) => {
     const {value, flags} = damageRuleSettings(source, key);
     if (!value || !flags.length) return;
@@ -226,10 +237,13 @@ export function addDamageRules(context, actor, token, item, rules) {
       priority: resolutionOnly ? Number.MAX_SAFE_INTEGER : undefined,
       predicate: {op: "all", children: flags.map(flag => ({op: "flag", source: "roll", flag}))}});
   };
-  if (context.targetItemId && context.targetUuids?.includes(token?.uuid)) {
-    if (item && item.type !== "armor") {
-      add(item, "resistance", sbsI18n("swade-better-called-shots.UI.Resistance_c35070bce1"), "subtract");
+  if (item || context.targetItemId && context.targetUuids?.includes(token?.uuid)) {
+    if (item && (item.type !== "armor" || breakingThings()?.getObjectStats(item))) {
+      add(item, item.type === "armor" ? "objectResistance" : "resistance", sbsI18n("swade-better-called-shots.UI.Resistance_c35070bce1"), "subtract");
       add(item, "weakness", sbsI18n("swade-better-called-shots.UI.Weakness_f3e0689e79"), "add");
+      const immunity = damageRuleSettings(item, "immunity").flags;
+      if (immunity.length) rules.push({label: item.name, selector: "immunity", type: "override", value: 0,
+        predicate: {op: "all", children: immunity.map(flag => ({op: "flag", source: "roll", flag}))}});
     }
     return;
   }
@@ -237,7 +251,11 @@ export function addDamageRules(context, actor, token, item, rules) {
   const location = context.calledShotId && context.targetUuids?.includes(token?.uuid)
     ? findShot(actor, context.calledShotId) : undefined;
   const worn = location?.worn ?? equippedArmour(actor).filter(armour => armour.system.locations.torso);
-  for (const armour of worn) add(armour, "resistance", sbsI18n("swade-better-called-shots.UI.Resistance_c35070bce1"), "subtract", true);
+  for (const armour of worn) {
+    if (breakingThings()?.getObjectStats(armour)?.condition !== "broken") {
+      add(armour, "resistance", sbsI18n("swade-better-called-shots.UI.Resistance_c35070bce1"), "subtract", true);
+    }
+  }
 }
 
 export function referenceNotes(shot, disarmLink) {

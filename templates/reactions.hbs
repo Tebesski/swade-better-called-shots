@@ -1,0 +1,33 @@
+<div class="bcs-reactions">
+  <div data-reaction-list></div>
+  <button type="button" data-add><i class="fa-solid fa-plus"></i> {{localize "swade-better-called-shots.Reactions.Add"}}</button>
+  <template>
+    <fieldset class="bcs-reaction">
+      <div class="bcs-reaction-heading">
+        <label><input type="checkbox" data-key="enabled"> {{localize "swade-better-called-shots.Reactions.Enabled"}}</label>
+        <input type="text" data-key="name" required aria-label="{{localize 'Name'}}" placeholder="{{localize 'Name'}}">
+        <button type="button" data-remove class="icon fa-solid fa-trash" aria-label="{{localize 'Delete'}}"></button>
+      </div>
+      <div class="bcs-field-grid">
+        <label>{{localize "swade-better-called-shots.Reactions.Trigger"}} <select data-key="trigger">{{selectOptions triggers}}</select></label>
+        <label>{{localize "swade-better-called-shots.Reactions.Hit"}} <select data-key="scope">{{selectOptions scopes}}</select></label>
+        <label>{{localize "swade-better-called-shots.Reactions.Minimum"}} <input type="number" min="0" data-key="minimum"></label>
+        <label>{{localize "swade-better-called-shots.Reactions.Types"}}
+          <span class="bcs-reaction-value"><input type="text" data-key="types"><button type="button" data-pick="types" class="icon fa-solid fa-droplet" title="{{localize 'SBE.DamageTypes.Pick'}}"></button></span>
+        </label>
+        <label>{{localize "swade-better-called-shots.Reactions.Behavior"}} <select data-key="action">{{selectOptions actions}}</select></label>
+        <label>{{localize "swade-better-called-shots.Reactions.Recipient"}} <select data-key="target">{{selectOptions targets}}</select></label>
+      </div>
+      <label data-radius>{{localize "swade-better-called-shots.Reactions.Radius"}} <input type="number" min="1" data-key="radius"></label>
+      <label><span data-value-label></span>
+        <span class="bcs-reaction-value"><input type="text" data-key="value" required>
+          <button type="button" data-effect class="icon fa-solid fa-list" title="{{localize 'swade-better-called-shots.Reactions.PickEffect'}}"></button>
+        </span>
+      </label>
+      <label data-outgoing>{{localize "swade-better-called-shots.Reactions.Outgoing"}}
+        <span class="bcs-reaction-value"><input type="text" data-key="outgoing"><button type="button" data-pick="outgoing" class="icon fa-solid fa-droplet" title="{{localize 'SBE.DamageTypes.Pick'}}"></button></span>
+      </label>
+      <label><input type="checkbox" data-key="ask"> {{localize "swade-better-called-shots.Reactions.Ask"}}</label>
+    </fieldset>
+  </template>
+</div>

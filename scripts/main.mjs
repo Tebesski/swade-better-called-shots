@@ -2,12 +2,14 @@ import {MODULE_ID, actorShots, addDamageRules, addTargetFlags, generatedGearFlag
 import {loadDisarmRule} from "./disarm.mjs";
 import {openCalledShots, refreshCalledShots, renderActorButton, renderGearFields} from "./sheets.mjs";
 import {installRolls} from "./rolls.mjs";
-import {installDamage} from "./damage.mjs";
+import {installDamage, objectDamageResult, objectTarget, openObjectDamage, revertObjectDamage} from "./damage.mjs";
+import {installReactions} from "./reactions.mjs";
 
 Hooks.once("setup", () => {
   installRolls();
   installDamage();
-  game.modules.get(MODULE_ID).api = Object.freeze({actorShots, openCalledShots});
+  installReactions();
+  game.modules.get(MODULE_ID).api = Object.freeze({actorShots, openCalledShots, objectTarget, objectDamageResult, openObjectDamage, revertObjectDamage});
 });
 Hooks.once("ready", () => { void loadDisarmRule(); });
 Hooks.on("swadeBetterEffectsAutomaticFlags", (item, flags) => { flags.push(...generatedGearFlags(item)); });

@@ -1,11 +1,9 @@
+import {effects, setting} from "./integrations.mjs";
 import {t as sbsI18n} from "./i18n.mjs";
-import {catalogFlags} from "../../swade-better-effects/scripts/flags.mjs";
-import {normalizeFlags, normalizePattern} from "../../swade-better-effects/scripts/rules.mjs";
-import {cleanRollNote} from "../../swade-better-effects/scripts/roll-notes.mjs";
-import {ChoicePicker} from "../../swade-better-setting/scripts/picker.mjs";
 import {MODULE_ID, MODES, SCALES, actorLocations, actorShots, attackModifier, damageRuleSettings, gearSettings, isCreature, isGear, rollNotes,
   scaleLabel, shotFlags, signed} from "./shots.mjs";
 import {disarmRuleLink, loadDisarmRule} from "./disarm.mjs";
+import {openReactions} from "./reaction-editor.mjs";
 
 const {ApplicationV2, DialogV2, HandlebarsApplicationMixin} = foundry.applications.api;
 const editors = new WeakMap();
@@ -72,17 +70,17 @@ async function pickScale(current, onSelect) {
 }
 
 function pickFlag(input, shot) {
-  const used = new Set([...normalizeFlags(input.value), ...shotFlags({...shot, flags: []})]);
-  const choices = catalogFlags().filter(flag => !used.has(flag)).map(flag => ({key: flag, name: flag}));
-  return new ChoicePicker({
+  const used = new Set([...effects().normalizeFlags(input.value), ...shotFlags({...shot, flags: []})]);
+  const choices = effects().catalogFlags().filter(flag => !used.has(flag)).map(flag => ({key: flag, name: flag}));
+  return setting().openChoicePicker({
     choices,
     window: {title: sbsI18n("swade-better-called-shots.UI.PickaFlag_ccad2a0253")},
     onSelect: flag => {
       if (!input.isConnected) return;
-      input.value = normalizeFlags([...normalizeFlags(input.value), flag]).join(", ");
+      input.value = effects().normalizeFlags([...effects().normalizeFlags(input.value), flag]).join(", ");
       input.dispatchEvent(new Event("change", {bubbles: true}));
     }
-  }).render({force: true});
+  });
 }
 
 class CalledShotsEditor extends HandlebarsApplicationMixin(ApplicationV2) {
@@ -114,7 +112,7 @@ class CalledShotsEditor extends HandlebarsApplicationMixin(ApplicationV2) {
       modes: shot.item ? MODES.map(mode => ({...mode, value: shot.adjustments[mode.key]})) : [],
       notes: rollNotes(shot, disarmRuleLink()).map(note => ({...note, exact: note.outcome === "exact"}))
     });
-    return {...await super._prepareContext(options), appId: this.id, editable: this.actor.isOwner,
+    return {...await super._prepareContext(options), appId: this.id, editable: this.actor.isOwner, editReactions: game.user.isGM && isCreature(this.actor),
       stages: STAGES, outcomes: OUTCOMES, helmets: {opened: sbsI18n("swade-better-called-shots.UI.Openedhelmet_7c19240a2a"), closed: sbsI18n("swade-better-called-shots.UI.Closedhelmet_899959d23e")},
       groups: [
         {label: this.actor.type === "vehicle" ? "Vehicle parts" : sbsI18n("swade-better-called-shots.UI.Bodylocations_fc7007c432"), shots: locations.map(present)},
@@ -132,7 +130,10 @@ class CalledShotsEditor extends HandlebarsApplicationMixin(ApplicationV2) {
       const button = event.target.closest("button");
       if (!button) return;
       const row = button.closest(".bcs-shot");
-      if (button.hasAttribute("data-bcs-pick-scale")) {
+      if (button.hasAttribute("data-bcs-reactions")) {
+        button.disabled = true;
+        void openReactions(this.actor).catch(report).finally(() => { button.disabled = false; });
+      } else if (button.hasAttribute("data-bcs-pick-scale")) {
         const scale = field(row, "scale");
         void pickScale(scale, () => scale.dispatchEvent(new Event("change", {bubbles: true}))).catch(report);
       } else if (button.hasAttribute("data-bcs-pick-flag")) {
@@ -215,7 +216,7 @@ class CalledShotsEditor extends HandlebarsApplicationMixin(ApplicationV2) {
         const defaultNoteOverrides = {};
         for (const element of row.querySelectorAll(".bcs-note")) {
           const note = {stage: noteField(element, "stage").value, outcome: noteField(element, "outcome").value,
-            raises: Math.max(1, readNumber(noteField(element, "raises"))), text: cleanRollNote(noteField(element, "text").value.trim())};
+            raises: Math.max(1, readNumber(noteField(element, "raises"))), text: effects().cleanRollNote(noteField(element, "text").value.trim())};
           const id = element.dataset.defaultNoteId;
           if (!id) {
             if (note.text) notes.push(note);
@@ -226,7 +227,7 @@ class CalledShotsEditor extends HandlebarsApplicationMixin(ApplicationV2) {
           if (Object.keys(note).some(key => note[key] !== baseline?.[key])) defaultNoteOverrides[id] = note.text ? note : false;
         }
         for (const id of defaults.keys()) defaultNoteOverrides[id] = false;
-        const settings = {damage: readNumber(field(row, "damage")), flags: normalizeFlags(field(row, "flags").value), notes};
+        const settings = {damage: readNumber(field(row, "damage")), flags: effects().normalizeFlags(field(row, "flags").value), notes};
         if (shot.item) {
           Object.assign(settings, {
             hardness: Math.max(0, readNumber(field(row, "hardness"))),
@@ -321,7 +322,7 @@ export function renderGearFields(app, root) {
   gear.className = "bcs-gear-stats";
   const prefix = `flags.${MODULE_ID}`;
   const update = (path, value) => { void item.update({[`${prefix}.${path}`]: value}).catch(report); };
-  function control(label, key, type, value, read) {
+  function control(label, key, type, value, read, save = value => update(key, value)) {
     const row = node(doc, "div");
     row.className = "form-group";
     const title = node(doc, "label", label);
@@ -339,12 +340,24 @@ export function renderGearFields(app, root) {
     input.addEventListener("change", event => {
       event.stopPropagation();
       if (!app.isEditable || !input.reportValidity()) return;
-      update(key, read(input));
+      save(read(input));
     });
     row.append(title, fields);
     return {row, fields, input};
   }
-  const hardness = control(sbsI18n("swade-better-called-shots.UI.Hardness_c5f4f8b1a0"), "shot.hardness", "number", values.hardness, readNumber);
+  const integrity = setting()?.breakingThings?.setCurrentIntegrity;
+  const defense = values.material
+    ? control(sbsI18n("swade-better-called-shots.BreakingThings.Integrity"), "integrity", "number", values.material.current,
+      input => input.valueAsNumber, value => { void integrity?.(item, value).catch(report); })
+    : control(sbsI18n("swade-better-called-shots.UI.Hardness_c5f4f8b1a0"), "shot.hardness", "number", values.hardness, readNumber);
+  if (values.material) {
+    Object.assign(defense.input, {max: String(values.material.max), step: "1", required: true,
+      disabled: !app.isEditable || !item.isOwner || !integrity});
+    defense.fields.classList.add("text-center", "bcs-integrity-fields");
+    const separator = node(doc, "strong", "/");
+    separator.className = "flex-separator";
+    defense.fields.append(separator, node(doc, "span", String(values.material.max)));
+  }
   const scale = control(sbsI18n("swade-better-called-shots.UI.Scale_f102986b39"), "shot.scale", "number", values.scaleOverride,
     input => input.value === "" ? null : readNumber(input));
   Object.assign(scale.input, {min: "-6", max: "6", step: "2", placeholder: String(values.derivedScale)});
@@ -364,7 +377,7 @@ export function renderGearFields(app, root) {
   const allow = control(sbsI18n("swade-better-called-shots.UI.AllowCalledShots_fbfac1d2e3"), "shot.allowCalledShots", "checkbox", values.allowCalledShots, input => input.checked);
   allow.row.classList.add("inline");
   allow.fields.replaceWith(allow.input);
-  gear.append(hardness.row, scale.row, allow.row);
+  gear.append(defense.row, scale.row, allow.row);
   const toughness = sidebar.querySelector('[name="system.toughness"]')?.closest(".form-group");
   const separator = sidebar.querySelector("hr");
   if (toughness) toughness.after(gear);
@@ -376,14 +389,20 @@ export function renderGearFields(app, root) {
   group.append(node(doc, "legend", "Called Shots"));
   const types = item.type === "armor" ? [["resistance", sbsI18n("swade-better-called-shots.UI.ProvidesResistance_2240f60d76")]]
     : [["resistance", sbsI18n("swade-better-called-shots.UI.Resistance_c35070bce1")], ["weakness", sbsI18n("swade-better-called-shots.UI.Weakness_f3e0689e79")]];
+  if (values.material) {
+    if (item.type === "armor") types.push(["objectResistance", sbsI18n("swade-better-called-shots.BreakingThings.ObjectResistance")],
+      ["weakness", sbsI18n("swade-better-called-shots.UI.Weakness_f3e0689e79")]);
+    types.push(["immunity", sbsI18n("swade-better-called-shots.BreakingThings.Immunity")]);
+  }
   for (const [key, label] of types) {
     const {value, flags} = damageRuleSettings(item, key);
     const amount = control(label, `${key}.value`, "number", value, readNumber);
     const condition = control(`${label} flags`, `${key}.flags`, "text", flags.join(", "),
-      input => [...new Set(input.value.split(",").map(normalizePattern).filter(Boolean))]);
+      input => [...new Set(input.value.split(",").map(effects().normalizePattern).filter(Boolean))]);
     condition.input.placeholder = sbsI18n("swade-better-called-shots.UI.egfirearm_e753a3d9d5");
     condition.input.dataset.tooltip = sbsI18n("swade-better-called-shots.UI.CommaseparateddamageflagsAllmust_d90c5a4552");
-    group.append(amount.row, condition.row);
+    if (key !== "immunity") group.append(amount.row);
+    group.append(condition.row);
   }
   properties.prepend(group);
 }

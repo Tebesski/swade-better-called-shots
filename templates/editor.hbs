@@ -1,5 +1,6 @@
 <div class="standard-form bcs-editor-content">
   <div class="bcs-editor-scroll">
+  {{#if editReactions}}<button type="button" data-bcs-reactions><i class="fa-solid fa-bolt"></i> {{localize "swade-better-called-shots.Reactions.Title"}}</button>{{/if}}
   {{#each groups}}
     <section class="bcs-shot-group">
       <h3>{{label}}</h3>

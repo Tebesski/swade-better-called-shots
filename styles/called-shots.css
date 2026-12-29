@@ -72,6 +72,15 @@
    overflow: auto;
    padding: 0.25rem;
 }
+.bcs-editor-scroll > [data-bcs-reactions] { margin-bottom: .6rem; }
+.bcs-reaction-dialog .dialog-content { max-height: 70vh; overflow: auto; }
+.bcs-reaction { display: grid; gap: .5rem; margin: 0 0 .7rem; }
+.bcs-reaction .bcs-field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.bcs-reaction label { min-width: 0; }
+.bcs-reaction-heading, .bcs-reaction-value { display: flex; align-items: center; gap: .4rem; }
+.bcs-reaction-heading > label { white-space: nowrap; }
+.bcs-reaction-heading input[type="text"], .bcs-reaction-value input { flex: 1; min-width: 0; }
+.bcs-reaction [hidden] { display: none; }
 .bcs-editor-content > footer {
    padding: 0.45rem 0.25rem 0.15rem;
    border-top: 1px solid var(--color-fieldset-border);
@@ -147,6 +156,13 @@
 .bcs-gear-stats .form-fields button {
    flex: 0 0 2rem;
 }
+.bcs-gear-stats .bcs-integrity-fields {
+   display: grid;
+   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+   gap: 0.5rem;
+   align-items: center;
+}
+.bcs-integrity-fields input { min-width: 0; }
 .bcs-scale-picker tr[data-size] button {
    width: auto;
    min-width: 6.5rem;

@@ -1,13 +1,7 @@
+import {effects, combat, breakingThings} from "./integrations.mjs";
 import {t as sbsI18n} from "./i18n.mjs";
-import {applyDamageFormula, sharedDamageRules} from "../../swade-better-effects/scripts/damage-formulas.mjs";
-import {documentFlags} from "../../swade-better-effects/scripts/flags.mjs";
-import {criticalFailure} from "../../swade-better-effects/scripts/roll-outcomes.mjs";
-import {setRollContext} from "../../swade-better-effects/scripts/roll-context.mjs";
-import {cleanRollNote} from "../../swade-better-effects/scripts/roll-notes.mjs";
-import {normalizeFlags} from "../../swade-better-effects/scripts/rules.mjs";
-import {MODULE_ID, EFFECTS, actorShots, attackModifier, findShot, rollNotes, rollOutcome, scaleOf, shotFlags, signed} from "./shots.mjs";
+import {MODULE_ID, EFFECTS, actorShots, attackModifier, calledShotContext, findShot, rollNotes, rollOutcome, scaleOf, signed} from "./shots.mjs";
 import {disarmRuleLink} from "./disarm.mjs";
-const combat = () => game.modules.get("swade-better-combat")?.api;
 
 const dialogStates = new WeakMap();
 const pendingRolls = new WeakMap();
@@ -15,7 +9,6 @@ const traitSources = new WeakMap();
 const linkedRolls = new WeakMap();
 const damageCommits = new WeakMap();
 
-const effects = () => game.modules.get(EFFECTS).api;
 const resolve = uuid => uuid ? foundry.utils.fromUuidSync(uuid) : null;
 const bonusDamage = () => game.i18n.localize("SWADE.BonusDamage");
 const conditionalBreakdown = `${MODULE_ID}.modifiers`;
@@ -26,7 +19,8 @@ function wrap(object, method, handler) {
 }
 
 function captureTrait(actor, _trait, roll, modifiers, options) {
-  if (options?.betterCombatFreeAttack || options?.item?.type !== "weapon") return;
+  const item = options?.item;
+  if (options?.betterCombatFreeAttack || !(item?.type === "weapon" || combat()?.isAttackWeapon?.(item))) return;
   const context = roll.options[EFFECTS];
   const target = game.user.targets.first()?.document;
   if (!context || !target?.actor || context.opposition || context.request || context.response) return;
@@ -82,16 +76,16 @@ function changeModifiers(app, state, shot) {
   for (const [mod, ignore] of state.replaced) mod.ignore = ignore;
   state.replaced.clear();
   if (!shot) {
-    if (state.shot) setRollContext(base, state.context);
+    if (state.shot) effects().setRollContext(base, state.context);
     state.shot = null;
     pendingRolls.delete(base.terms[0]);
     return;
   }
-  const flags = normalizeFlags([...shotFlags(shot), ...documentFlags(shot.item)]);
-  const shotContext = {...state.context, roll: normalizeFlags([...state.context.roll, ...flags]), targetUuids: [state.target.uuid],
-    calledShotId: shot.id, targetItemId: shot.item?.id};
+  const shotContext = calledShotContext(state.context, shot, state.target.uuid);
+  const objectRoll = shot.kind === "item" ? breakingThings()?.rollRules(shot.item) : null;
+  const noRaiseDamage = shot.kind === "item" && (objectRoll?.noRaiseDamage ?? true);
   const replaced = app.isTraitRoll ? [state.scaleMod, ...state.source?.conditional ?? []]
-    : shot.kind === "item" ? mods.filter(mod => ["SWADE.BonusDamage", bonusDamage()].includes(mod.label)) : [];
+    : noRaiseDamage ? mods.filter(mod => ["SWADE.BonusDamage", bonusDamage()].includes(mod.label)) : [];
   for (const mod of replaced) {
     if (!mod) continue;
     state.replaced.set(mod, mod.ignore);
@@ -105,7 +99,7 @@ function changeModifiers(app, state, shot) {
   }
   const value = app.isDamageRoll ? shot.damage : attackModifier(shot, scaleOf(state.actor));
   if (value) state.added.push({label: sbsI18n("swade-better-called-shots.UI.CalledShot_a6212f9fa6", {p0: (shot.name.replace(/[\[\]]/g, ""))}), value});
-  if (app.isDamageRoll && state.linked?.raisedAttack && shot.kind === "location") {
+  if (app.isDamageRoll && state.linked?.raisedAttack && !noRaiseDamage) {
     const die = state.weapon?.system.bonusDamageDie ?? 6;
     const count = state.weapon?.system.bonusDamageDice ?? 1;
     state.added.push({label: bonusDamage(), value: state.linked.raiseFormula ?? `+${count}d${die}x`});
@@ -117,11 +111,13 @@ function changeModifiers(app, state, shot) {
     id: shot.id, kind: shot.kind, name: shot.name, tokenUuid: state.target.uuid, tokenName: state.target.name,
     weaponUuid: state.weapon?.uuid ?? null,
     hardness: shot.hardness, heavy: shot.heavy, armour: shot.armour,
+    ...(shot.item && {itemId: shot.item.id, noAcing: objectRoll?.noAcing ?? true, noRaiseDamage,
+      ...(objectRoll && app.isDamageRoll && {objectDamageId: state.objectDamageId ??= foundry.utils.randomID()})}),
     heavyWeapon: state.weapon?.type === "weapon" && state.weapon.system.isHeavyWeapon === true,
     targetNumber: app.isTraitRoll ? targetNumber(state) : undefined,
-    notes: rollNotes(shot, disarmRuleLink()).map(note => ({...note, text: cleanRollNote(note.text, {publicContent: true})}))
+    notes: rollNotes(shot, disarmRuleLink()).map(note => ({...note, text: effects().cleanRollNote(note.text, {publicContent: true})}))
   };
-  setRollContext(base, shotContext);
+  effects().setRollContext(base, shotContext);
   pendingRolls.set(base.terms[0], state);
 }
 
@@ -154,9 +150,9 @@ function buildShotRoll(original, terms, options, damage) {
   let context = state.rollContext;
   if (damage) {
     const commit = damageCommits.get(terms[0]);
-    const acing = state.shot.kind !== "item" && !state.noAcing;
-    const rules = sharedDamageRules(context);
-    context = applyDamageFormula(roll, context, rules, acing);
+    const acing = !state.snapshot.noAcing && !state.noAcing;
+    const rules = effects().sharedDamageRules(context);
+    context = effects().applyDamageFormula(roll, context, rules, acing);
     if (roll.terms[0] && commit) damageCommits.set(roll.terms[0], commit);
     const combatDamage = terms[0].options["swade-better-combat"];
     if (roll.terms[0] && combatDamage) roll.terms[0].options["swade-better-combat"] = combatDamage;
@@ -165,7 +161,7 @@ function buildShotRoll(original, terms, options, damage) {
   } else {
     roll.targetNumber = state.snapshot.targetNumber;
   }
-  return setRollContext(roll, context);
+  return effects().setRollContext(roll, context);
 }
 
 function renderRollPicker(app, root) {
@@ -275,12 +271,13 @@ function renderRollPicker(app, root) {
   });
   if (!app.isDamageRoll) return;
   const objectShot = state.shot?.kind === "item";
+  const forceNoAcing = objectShot && state.snapshot.noAcing;
   const noAcing = root.querySelector('[name="noAcing"]');
-  noAcing.checked = objectShot || state.noAcing;
-  noAcing.disabled = objectShot;
+  noAcing.checked = forceNoAcing || state.noAcing;
+  noAcing.disabled = forceNoAcing;
   noAcing.addEventListener("change", () => { state.noAcing = noAcing.checked; });
   const raise = root.querySelector('button[name="extra"]');
-  if (raise) raise.disabled = raise.hidden = objectShot || !!state.linked;
+  if (raise) raise.disabled = raise.hidden = (objectShot && state.snapshot.noRaiseDamage) || !!state.linked;
   if (state.linked && !state.shot) {
     for (const submit of root.querySelectorAll("button.submit-roll")) submit.disabled = true;
   }
@@ -288,13 +285,13 @@ function renderRollPicker(app, root) {
 
 export function getCalledShot(message) {
   if (message.flags?.["swade-better-mounts"]?.redirectedShot) return null;
-  return message.getFlag(MODULE_ID, "shot") ?? message.significantRoll?.options?.[MODULE_ID];
+  return message.flags?.[MODULE_ID]?.shot ?? message.getFlag(MODULE_ID, "shot") ?? message.significantRoll?.options?.[MODULE_ID];
 }
 
 export function attackOutcomes(message, shot) {
   const roll = message.significantRoll;
   const adjustment = combat()?.rollAdjustment?.(message) ?? 0;
-  const critical = message.isCritfail ?? criticalFailure(roll);
+  const critical = message.isCritfail ?? effects().criticalFailure(roll);
   const pool = roll.terms[0];
   if (!Array.isArray(pool?.rolls)) return [{...rollOutcome(roll.total + adjustment, shot.targetNumber, critical), shot: 0}];
   const modifier = roll.total - pool.total + adjustment;
@@ -325,7 +322,7 @@ export async function rollShotDamage(message, raisedAttack, actionId) {
     isHeavyWeapon: damageAction?.isHeavyWeapon, flavour: damageAction?.name, sbsTargetingAction: damageAction ? actionId : "damage",
     betterCombatAttack: attack, betterCombatAttackId: attack.id ?? message.id,
     betterCombatTargets: [{uuid: target.uuid, name: target.name}],
-    [MODULE_ID]: {...shot, raisedAttack: shot.kind === "location" && raisedAttack}});
+    [MODULE_ID]: {...shot, raisedAttack}});
 }
 
 export function installRolls() {
@@ -352,7 +349,7 @@ export function installRolls() {
   wrap(RollDialog.prototype, "_prepareContext", async function (original, ...args) {
     const state = prepareDialog(this);
     const context = await original(...args);
-    if (state?.shot?.kind === "item" && this.isDamageRoll) context.noAcing = true;
+    if (state?.snapshot?.noAcing && this.isDamageRoll) context.noAcing = true;
     return context;
   });
   wrap(RollDialog.prototype, "_onRender", async function (original, ...args) {
@@ -371,7 +368,8 @@ export function installRolls() {
 
   const acing = Object.getOwnPropertyDescriptor(DamageRoll.prototype, "acing");
   Object.defineProperty(DamageRoll.prototype, "acing", {...acing, set(value) {
-    acing.set.call(this, this.options[MODULE_ID]?.kind === "item" ? false : value);
+    const shot = this.options[MODULE_ID];
+    acing.set.call(this, shot?.kind === "item" && shot.noAcing !== false ? false : value);
   }});
   Hooks.on("preCreateChatMessage", message => {
     const shot = getCalledShot(message);

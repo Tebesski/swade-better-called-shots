@@ -1,8 +1,8 @@
+import {effects, breakingThings} from "./integrations.mjs";
 import {t as sbsI18n} from "./i18n.mjs";
-import {prepareDamage} from "../../swade-better-effects/scripts/damage.mjs";
-import {damageAP, messageContext} from "../../swade-better-effects/scripts/roll-context.mjs";
 import {findShot, locationDefence, matchesNote, rollOutcome} from "./shots.mjs";
 import {attackOutcomes, getCalledShot, rollShotDamage} from "./rolls.mjs";
+import {reactToItemDamage} from "./reactions.mjs";
 
 const posting = new Set();
 const adjustment = message => game.modules.get("swade-better-combat")?.api?.rollAdjustment?.(message) ?? 0;
@@ -10,8 +10,14 @@ const damageTotal = message => message.significantRoll.total + adjustment(messag
 const isDamage = message => message.significantRoll?.options?.rollType === "damage";
 const report = error => ui.notifications.error(error.message, {console: true});
 const getToken = shot => foundry.utils.fromUuidSync(shot.tokenUuid);
+export function objectTarget(message, token) {
+  const shot = getCalledShot(message);
+  if (shot?.kind !== "item" || !token?.actor || shot.tokenUuid !== token.uuid) return null;
+  const item = token.actor.items.get(shot.itemId ?? shot.id?.slice(5));
+  return breakingThings()?.getObjectStats(item) ? item : null;
+}
 
-function locationValues(token, shot, message, {damage = damageTotal(message), ap = damageAP(message), heavyWeapon, customFlags} = {}) {
+function locationValues(token, shot, message, {damage = damageTotal(message), ap = effects().damageAP(message), heavyWeapon, customFlags} = {}) {
   const actor = token.actor;
   const location = findShot(actor, shot.id) ?? shot;
   const defender = new Proxy(actor, {get(target, key) {
@@ -19,16 +25,101 @@ function locationValues(token, shot, message, {damage = damageTotal(message), ap
     const value = Reflect.get(target, key, target);
     return typeof value === "function" ? value.bind(target) : value;
   }});
-  const context = {...messageContext(message), calledShotId: shot.id, targetUuids: [token.uuid]};
-  return prepareDamage(defender, token, message, {...locationDefence(actor, location), damage, ap, context, heavyWeapon, customFlags});
+  const context = {...effects().getRollContext(message), calledShotId: shot.id, targetUuids: [token.uuid]};
+  return effects().prepareDamage(defender, token, message, {...locationDefence(actor, location), damage, ap, context, heavyWeapon, customFlags});
 }
 
 function itemOutcome(message, shot) {
   const total = damageTotal(message);
   const heavyWeapon = message.significantRoll.options?.isHeavyWeapon ?? shot.heavyWeapon;
+  const token = getToken(shot);
+  const item = objectTarget(message, token);
+  const api = breakingThings();
+  const resolution = {token, context: {...effects().getRollContext(message), calledShotId: shot.id}, heavy: shot.heavy, heavyWeapon};
+  const outcome = api?.previewObjectDamage?.(item, total, resolution);
+  if (outcome) {
+    const id = shot.objectDamageId ?? message.inlineDamageResultId ?? message.id;
+    const application = api.objectDamageApplication?.(item, id);
+    return {...outcome, item, id, resolution, rawTotal: total,
+      applied: !!application || !!item.getFlag("swade-better-setting", "breakingThings")?.applied?.includes(id),
+      revertible: !!api.revertObjectDamage && Number.isSafeInteger(application?.loss) && application.loss > 0};
+  }
+  if (shot.objectDamageId) return {success: false, raises: 0, unavailable: true};
   if (shot.heavy && !heavyWeapon) return {success: false, raises: 0, heavyBlocked: true};
   // Hardness must be exceeded. Item damage has no mechanical raises.
   return {success: total > shot.hardness, raises: total > shot.hardness ? Math.floor((total - shot.hardness) / 4) : 0};
+}
+
+const bt = (key, data) => sbsI18n(`swade-better-called-shots.BreakingThings.${key}`, data);
+
+export function objectDamageResult(message, token) {
+  const saved = isDamage(message) ? message : effects().inlineDamageMessage(message, token.uuid);
+  return saved && itemOutcome(saved, getCalledShot(saved));
+}
+
+export async function revertObjectDamage(message, token, id) {
+  message = game.messages.get(message.id);
+  token = foundry.utils.fromUuidSync(token.uuid);
+  if (!game.user.isGM || !message?.visible || message.isContentVisible === false || !token?.actor?.isOwner) return;
+  const result = objectDamageResult(message, token);
+  if (!result?.revertible || result.id !== id || !result.item?.isOwner) return;
+  if (!await breakingThings().revertObjectDamage(result.item, id)) return;
+  await message.unsetFlag("swade-better-called-shots", "appliedObjectDamage");
+}
+
+export async function openObjectDamage(message, token, {reroll = false} = {}) {
+  if (message.visible === false || message.isContentVisible === false || !objectTarget(message, token)) return;
+  let saved = isDamage(message) ? message : effects().inlineDamageMessage(message, token.uuid);
+  if (!saved || reroll && !itemOutcome(saved, getCalledShot(saved)).applied) {
+    if (!await effects().rollInlineDamage(message, token.uuid)) return;
+    saved = effects().inlineDamageMessage(message, token.uuid);
+  }
+  if (!saved) return;
+  const shot = getCalledShot(saved);
+  const result = itemOutcome(saved, shot);
+  if (!result.item || result.applied) return;
+  const canApply = game.users.activeGM ? game.users.activeGM.isSelf : result.item.isOwner;
+  return breakingThings().openDamageDialog({item: result.item, token, total: result.rawTotal,
+    resolution: result.resolution, id: result.id, canApply, onApplied: async applied => {
+      if (message.isOwner) await message.setFlag("swade-better-called-shots", "appliedObjectDamage", result.id);
+      if (game.user.isGM) await reactToItemDamage(saved, shot, applied.total, applied.flags);
+    }});
+}
+
+function renderObjectResult(result, outcome, message, shot) {
+  const doc = result.ownerDocument;
+  const status = doc.createElement("span");
+  const statusText = current => current.heavyBlocked ? sbsI18n("swade-better-called-shots.UI.AHeavyWeaponisrequired_a6d4a7e30d")
+    : current.immune ? bt("Immune", {source: current.immune}) : current.applied ? bt("Applied")
+      : current.current === 0 ? bt("AlreadyBroken") : current.loss ? bt("IntegrityLoss", current)
+        : sbsI18n("swade-better-called-shots.UI.Hardnessheld_b349c7fc04");
+  status.textContent = statusText(outcome);
+  result.append(status);
+  const canApply = game.users.activeGM ? game.users.activeGM.isSelf : outcome.item.isOwner;
+  if (!canApply || outcome.applied || !outcome.loss) return;
+  const apply = doc.createElement("button");
+  apply.type = "button";
+  apply.textContent = bt("Apply");
+  apply.addEventListener("click", async () => {
+    apply.disabled = true;
+    let applied;
+    try {
+      const current = itemOutcome(message, shot);
+      if (!current.item || current.applied || !current.loss) {
+        status.textContent = current.item ? statusText(current) : bt("Unavailable");
+        apply.remove();
+        return;
+      }
+      applied = await breakingThings().applyObjectDamage(current.item, current.rawTotal, {id: current.id, resolution: current.resolution});
+      if (!applied) { apply.remove(); return; }
+      status.textContent = bt("Applied");
+      apply.remove();
+      if (message.isOwner) await message.setFlag("swade-better-called-shots", "appliedObjectDamage", current.id);
+      // Item damage reactions fire when the Integrity loss is actually applied.
+      if (game.user.isGM) await reactToItemDamage(message, shot, current.total);
+    } catch (error) { report(error); if (!applied) apply.disabled = false; }
+  });
+  result.append(apply);
 }
 
 function damageOutcome(message, shot) {
@@ -78,7 +169,11 @@ function renderShotCard(message, root) {
   const hits = attacks.filter(attack => attack.success);
   const outcome = damage ? damageOutcome(message, shot)
     : hits.reduce((best, attack) => attack.raises > best.raises ? attack : best, hits[0] ?? attacks[0] ?? {success: false, raises: 0});
-  if (shot.kind === "location" && root.querySelector(".sbe-target-row")) {
+  if (root.querySelector(".sbe-target-row")) {
+    if (damage && shot.kind === "item") {
+      card.querySelector(".wounds-calc")?.remove();
+      root.classList.add("bcs-called-damage");
+    }
     void renderNotes(message, root, shot, outcome).catch(report);
     if (!damage && shot.notes?.some(note => note.stage === "damage")) {
       const saved = game.modules.get("swade-better-effects")?.api?.inlineDamageMessage?.(message, shot.tokenUuid);
@@ -93,9 +188,12 @@ function renderShotCard(message, root) {
     const controls = card.querySelector(".wounds-calc");
     if (shot.kind === "item") {
       controls?.remove();
-      const status = doc.createElement("span");
-      status.textContent = outcome.heavyBlocked ? sbsI18n("swade-better-called-shots.UI.AHeavyWeaponisrequired_a6d4a7e30d") : outcome.success ? sbsI18n("swade-better-called-shots.UI.Destroyed_ff49630c24") : sbsI18n("swade-better-called-shots.UI.Hardnessheld_b349c7fc04");
-      result.append(status);
+      if (outcome.item) renderObjectResult(result, outcome, message, shot);
+      else {
+        const status = doc.createElement("span");
+        status.textContent = outcome.unavailable ? bt("Unavailable") : outcome.heavyBlocked ? sbsI18n("swade-better-called-shots.UI.AHeavyWeaponisrequired_a6d4a7e30d") : outcome.success ? sbsI18n("swade-better-called-shots.UI.Destroyed_ff49630c24") : sbsI18n("swade-better-called-shots.UI.Hardnessheld_b349c7fc04");
+        result.append(status);
+      }
     }
     root.classList.add("bcs-called-damage");
   } else {
@@ -138,11 +236,16 @@ function renderShotCard(message, root) {
 }
 
 async function announceDestruction(message, userId) {
-  if (game.user.id !== userId || !isDamage(message)) return;
+  if (!(game.user.id === userId || game.users.activeGM?.isSelf) || !isDamage(message)) return;
   const shot = getCalledShot(message);
-  if (shot?.kind !== "item" || !itemOutcome(message, shot).success || posting.has(message.uuid)) return;
+  if (shot?.kind !== "item" || posting.has(message.uuid)) return;
+  const outcome = itemOutcome(message, shot);
+  if (outcome.item || !outcome.success) return;
   posting.add(message.uuid);
   try {
+    if (game.users.activeGM?.isSelf && message.isContentVisible !== false)
+      void Promise.resolve(reactToItemDamage(message, shot, damageTotal(message))).catch(report);
+    if (game.user.id !== userId) return;
     const name = foundry.utils.escapeHTML(shot.name);
     await ChatMessage.create({content: sbsI18n("swade-better-called-shots.UI.Thewasdestroyed_e76af5972e", {p0: (name)}), speaker: message.speaker,
       whisper: [...message.whisper], blind: message.blind});
